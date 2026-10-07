@@ -1,0 +1,11 @@
+numpy
+scipy
+pandas
+pyarrow
+openpyxl
+pvlib
+numba
+cvxpy
+clarabel
+lightgbm
+torch
