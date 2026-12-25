@@ -18,6 +18,8 @@ This repository contains the code that prepares the data and runs all experiment
 | `method.py` | UNCLAMP (battery detection, phase decoding, regional solar and load model, estimation) |
 | `baselines.py` | Label-free baselines, Neighbor PV, and supervised models |
 | `run_all_btm_experiments.py` | Experiment driver |
+| `reference.py` | Objective of the estimation step and the reference updates with proved convergence |
+| `analyses.py` | Validation of the decoded types, convergence, starting values, and conditions of use |
 | `run_all.sh` | Runs data preparation and every experiment in sequence |
 | `tuning/` | Hyper-parameter selection on the NextGen development homes |
 | `scripts/download_data.sh` | Downloads the NextGen and Cyprus source files |
@@ -87,6 +89,24 @@ python run_all_btm_experiments.py main 0 4        # worker 0 of 4 (start workers
 
 Every task writes one JSON file to `results/<experiment>/`, and finished tasks are skipped, so runs can be resumed.
 Clear-sky profiles, simulated batteries, and the per-home convex baselines are cached in `cache/`.
+
+### Validation and convergence analyses
+
+```bash
+python analyses.py phases                         # act-real, act-sim, and cyprus at 100% adoption
+python analyses.py updates cyprus                 # one setting
+```
+
+| Analysis | Content |
+|---|---|
+| `phases` | Battery operation, battery energy, state of charge, and validity of the one-sided constraints in each decoded type |
+| `corrected` | NMAE with decoded types corrected by the battery power |
+| `quantiles` | Validity of the constraints and NMAE for different quantiles of the night load |
+| `updates` | Effect of each approximation in the updates, and objective and NMAE along the iterations for UNCLAMP and the reference updates |
+| `starts` | Dependence on the starting values |
+| `conditions` | Full-charge test for smaller PV systems, and both load losses with London loads |
+
+Each analysis writes one JSON file per setting to `results/analyses/`.
 
 ### Names used in the code
 

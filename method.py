@@ -19,7 +19,7 @@ smoothed weighted LS for mu_i.  Battery power, load, state of charge and usable 
 (Taper offsets and a selection filter are kept as options for analysis; they are off in the default configuration.)
 """
 import numpy as np
-from scipy.optimize import nnls
+from scipy.optimize import nnls, lsq_linear
 
 EQ, CL, TP, NA, RL = 0, 1, 2, 3, 4
 
@@ -27,7 +27,8 @@ DEFAULT = dict(eps=0.05, K_tap=6, iters=30, tau_q=0.3, delta=0.05, lam_kappa=3.0
                lam_h=3.0, lam_m=1.0, lam_tau=2.0, batt_thr=0.10, kappa_max=1.4,
                use_basis=True, use_profile=True, use_taper=False, use_rl=True, use_sel=False, use_hinge=True,
                sel_q=(0.05, 0.95), hinge_q=(0.05, 0.95), lam_hinge=1.0, shared=True,
-               use_weekend=False, lam_we=1.0, use_dayoff=False, lam_day=20.0)
+               use_weekend=False, lam_we=1.0, use_dayoff=False, lam_day=20.0,
+               rescale=True, exact_kappa=False, exact_mu=False, beta=None, start=None, callback=None)   # options of analyses.py
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -136,6 +137,22 @@ def decode_all(R, y, c, hasb=None):
 # ------------------------------------------------------------------------------------------------------------------
 # 2. estimator
 # ------------------------------------------------------------------------------------------------------------------
+def box_solve(A, r, lo, hi, maxit=60):
+    """Minimizer of 0.5 x'Ax - r'x on lo <= x <= hi (primal-dual active set, checked by the optimality conditions)."""
+    x = np.linalg.solve(A, r)
+    if (x >= lo - 1e-12).all() and (x <= hi + 1e-12).all(): return np.clip(x, lo, hi)
+    aL, aU = x < lo, x > hi
+    for _ in range(maxit):
+        F = ~(aL | aU); x = np.where(aL, lo, np.where(aU, hi, 0.0))
+        if F.any(): x[F] = np.linalg.solve(A[np.ix_(F, F)], r[F] - A[np.ix_(F, ~F)] @ x[~F])
+        g = A @ x - r
+        nL = (F & (x < lo - 1e-10)) | (aL & (g > -1e-10)); nU = (F & (x > hi + 1e-10)) | (aU & (g < 1e-10))
+        if (nL == aL).all() and (nU == aU).all(): return np.clip(x, lo, hi)
+        aL, aU = nL, nU
+    Lc = np.linalg.cholesky(A)
+    return lsq_linear(Lc.T, np.linalg.solve(Lc, r), (lo, hi), method='bvls').x
+
+
 def _d2(n):
     D = np.zeros((max(n - 2, 0), n))
     for r in range(n - 2): D[r, r:r + 3] = [1, -2, 1]
@@ -190,6 +207,7 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
         m = day & (code[:, i] == EQ) & v[:, i]
         if m.sum() > 10: W[i] = nnls(kap[m, None] * Bk[m], Mu[m, i] - y0[m, i])[0]
         if W[i].sum() == 0: W[i, -1] = 1.0
+    if c['start'] is not None: kap, W, mu = c['start'](kap, W, mu)   # modified starting values
     wt = eqm.astype(float)
     fmask = eqm.copy(); fmask_mu = eqm.copy()
     D2cache = {}
@@ -241,7 +259,7 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
                 Rr = np.zeros((1, ncol)); lr = np.sqrt(c['lam_tau'] * nm_ / 100); Rr[0, K + ntap] = lr
                 rows.append(Rr); rhs.append(np.array([lr * phat[i]]))
             if mh_.any():
-                wh = np.sqrt(c['lam_hinge'] * np.median(wt[m, i]))
+                wh = np.sqrt(c['lam_hinge'] * (np.median(wt[m, i]) if c['beta'] is None else c['beta']))
                 Hh = np.zeros((mh_.sum(), ncol)); Hh[:, :K] = ki[mh_, None] * Bk[mh_] * wh
                 rows.append(Hh); rhs.append(htgt[mh_, i] * wh)
             sol = nnls(np.vstack(rows), np.concatenate(rhs), maxiter=5000)[0]
@@ -253,7 +271,7 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
         Z = Mu - y0 + off                                   # equals P on equality entries
         # ---- (b) clear-sky index: shared (one small dense system per day) or per home
         lk = c['lam_kappa'] * N / 10; l0 = c['lam_kappa0'] * N / 10
-        wmed = np.median(wt[fmask & day[:, None]]) if (fmask & day[:, None]).any() else 1.0
+        wmed = c['beta'] if c['beta'] is not None else np.median(wt[fmask & day[:, None]]) if (fmask & day[:, None]).any() else 1.0
         for d, (s, e) in enumerate(zip(starts, ends)):
             dd = np.where(day[s:e])[0]
             if len(dd) == 0: continue
@@ -263,7 +281,7 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
             if c['shared']:
                 A = np.diag((Wm * C[ix] ** 2).sum(1) + (Wh * C[ix] ** 2).sum(1)) + lk * D2cache[n] + l0 * np.eye(n)
                 r = (Wm * C[ix] * Z[ix]).sum(1) + (Wh * C[ix] * htgt[ix]).sum(1) + l0 * c['kappa0']
-                kap[ix] = np.clip(np.linalg.solve(A, r), 0, c['kappa_max'])
+                kap[ix] = box_solve(A, r, 0, c['kappa_max']) if c['exact_kappa'] else np.clip(np.linalg.solve(A, r), 0, c['kappa_max'])
             else:
                 for i in range(N):
                     A = np.diag(Wm[:, i] * C[ix, i] ** 2 + Wh[:, i] * C[ix, i] ** 2) + (lk / N) * D2cache[n] + (l0 / N) * np.eye(n)
@@ -295,7 +313,7 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
                             lv = mlev[i] if np.isfinite(mlev[i]) else 0.5
                             rr = c['lam_level'] * np.mean(Dg[Dg > 0]) if (Dg > 0).any() else 0.0
                             Dg = Dg + rr; rb = rb + rr * lv
-                        mu[:, i] = np.linalg.solve(np.diag(Dg + 1e-6) + Hs, rb)
+                        mu[:, i] = box_solve(np.diag(Dg + 1e-6) + Hs, rb, 0.02, np.inf) if c['exact_mu'] else np.linalg.solve(np.diag(Dg + 1e-6) + Hs, rb)
                 mu = np.clip(mu, 0.02, None)
                 if c['use_dayoff']:                          # shrunken per home-day load level offset
                     Mb = mu[hm[:, None], cols] + wko[hcell][:, :] * wkend[:, None]
@@ -316,7 +334,8 @@ def fit(R, y, cfg=None, hasb=None, verbose=False, decoded=None, Loracle=None):
         wt = np.where(res > 0, q, 1 - q) / np.maximum(np.abs(res), c['delta']) * eqm
         if c['shared']:
             s95 = np.percentile(kap[day], 95)
-            if s95 > 0: kap /= s95; W *= s95
+            if s95 > 0 and c['rescale']: kap /= s95; W *= s95
+        if c['callback'] is not None: c['callback'](it + 1, kap, W, mu, wt)
         if verbose and (it % 10 == 0 or it == c['iters'] - 1):
             print('  it', it, 'kappa mean', kap[day].mean().round(3))
     C = Bk @ W.T
